@@ -1,0 +1,21 @@
+# Python and local files
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+.gradio/
+.env
+.claude/
+snapshots/
+
+# The two model files in model/ are included (see model/README.md); partial downloads are not
+model/**/*.part
+multimode/hf_space/
+
+# Team photos and slides: keep private
+presentation/
+
+# User guides and the old summary: kept on this computer only
+*.pdf
+multimode/README_AR.md
+model/README.md

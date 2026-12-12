@@ -1,0 +1,12 @@
+---
+title: Helmet Guard
+emoji: 🪖
+colorFrom: indigo
+colorTo: purple
+sdk: gradio
+sdk_version: 6.32.0
+python_version: "3.12.12"
+app_file: multimode/app.py
+pinned: false
+short_description: Motorcycle helmet detection (Arabic, English, Indonesian)
+---

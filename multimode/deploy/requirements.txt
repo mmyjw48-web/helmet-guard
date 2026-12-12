@@ -1,0 +1,10 @@
+# Server requirements for Hugging Face Spaces (Python 3.12, ZeroGPU). All versions pinned.
+# Gradio is NOT listed: Spaces installs it from `sdk_version` in README.md (6.32.0).
+# The `spaces` package is provided by the ZeroGPU runtime.
+torch==2.13.0
+torchvision==0.28.0
+ultralytics==8.4.218
+opencv-python==5.1.0.95
+numpy==2.5.5
+imageio-ffmpeg==0.8.1
+lap==0.5.14
