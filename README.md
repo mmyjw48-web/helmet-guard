@@ -107,7 +107,7 @@ multimode/
 
 ## Deployment
 
-`python multimode/deploy/prepare_space.py` builds a folder for a Hugging Face Space (ZeroGPU). It contains the model weights: our own helmet model and the Ultralytics COCO model. Check the licenses in Acknowledgements before publishing.
+`python multimode/deploy/prepare_space.py` builds a folder for a Hugging Face Space (ZeroGPU); add `--docker` for a Docker Space on CPU. It contains the model weights: our own helmet model and the Ultralytics COCO model. Check the licenses in Acknowledgements before publishing.
 
 ## Limitations
 

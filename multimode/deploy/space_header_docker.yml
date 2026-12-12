@@ -1,0 +1,10 @@
+---
+title: Helmet Guard
+emoji: 🪖
+colorFrom: indigo
+colorTo: purple
+sdk: docker
+app_port: 7860
+pinned: false
+short_description: Motorcycle helmet detection (Arabic, English, Indonesian)
+---
