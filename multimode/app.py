@@ -28,11 +28,11 @@ import cv2  # noqa: E402
 import gradio as gr  # noqa: E402
 import numpy as np  # noqa: E402
 
-from helmet_core import DEFAULT_WEIGHTS, HelmetDetector  # noqa: E402
+from helmet_core import DEFAULT_WEIGHTS, CumulativeCounter, HelmetDetector  # noqa: E402
 from i18n import DEFAULT_LANG, missing_keys, norm, t  # noqa: E402
-from ui_assets import (HEAD, SKELETON, THEME, card, compare_html, empty_card, empty_compare,  # noqa: E402
+from ui_assets import (HEAD, SKELETON, THEME, card, camera_wait_card, compare_html, counter_card, empty_card, empty_compare,  # noqa: E402
                        hero_html, how_html, tip_camera, tip_cctv, tip_cctv_public, tip_live)
-from video_utils import analyze_video  # noqa: E402
+from video_utils import iter_analyze_video  # noqa: E402
 
 detector: HelmetDetector | None = None
 
@@ -116,7 +116,7 @@ def _detect(bgr, conf, imgsz, require_bike):
 def _analyze(video_path, out_dir, conf, imgsz, stride, require_bike, track, max_seconds, start_msg,
              progress=gr.Progress()):
     progress(0, desc=start_msg)
-    return analyze_video(detector, video_path, out_dir, conf=conf, imgsz=int(imgsz), stride=stride,
+    yield from iter_analyze_video(detector, video_path, out_dir, conf=conf, imgsz=int(imgsz), stride=stride,
                          require_bike=require_bike, track=track, max_seconds=max_seconds,
                          max_width=VIDEO_MAX_WIDTH, progress=lambda p, msg: progress(p, desc=msg))
 
@@ -166,14 +166,20 @@ def run_video(video_path, conf, imgsz, stride, require_bike, track, max_seconds,
     fps0 = probe.get(cv2.CAP_PROP_FPS) or 25.0
     dur = (probe.get(cv2.CAP_PROP_FRAME_COUNT) or 0) / fps0
     probe.release()
-    yield None, SKELETON, None, None
+    empty_totals = counter_card(lang) if track else counter_card(lang, None, None)  # reset at every run
+    yield None, SKELETON, None, None, empty_totals
     _cleanup_temp()
     stride = min(30, max(1, int(stride or 1)))
     max_seconds = min(MAX_VIDEO_SECONDS, max(0, float(max_seconds or 0)) or MAX_VIDEO_SECONDS)
     out_dir = tempfile.mkdtemp(prefix="helmet_video_")
     try:
-        stats = _analyze(video_path, out_dir, conf, imgsz, stride, require_bike, track, max_seconds,
-                         t(lang, "progress.start"), progress=progress)
+        stats = None
+        for kind, payload in _analyze(video_path, out_dir, conf, imgsz, stride, require_bike, track, max_seconds,
+                                      t(lang, "progress.start"), progress=progress):
+            if kind == "done":
+                stats = payload
+            else:  # running totals while the video is still being analysed
+                yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), counter_card(lang, *payload)
     except gr.Error:
         shutil.rmtree(out_dir, ignore_errors=True)
         raise
@@ -195,7 +201,8 @@ def run_video(video_path, conf, imgsz, stride, require_bike, track, max_seconds,
         html = card("bad", t(lang, "vres.viol.title"), t(lang, "vres.viol.sub", pct=f"{pct:.0f}"), metrics)
     else:
         html = card("ok", t(lang, "vres.ok.title"), t(lang, "vres.ok.sub"), metrics)
-    yield stats["video"], html, stats["snapshots"], stats["csv"]
+    totals = counter_card(lang, stats["unique_helmet"], stats["unique_violators"])
+    yield stats["video"], html, stats["snapshots"], stats["csv"], totals
 
 
 # =============================================================== mode 3: camera
@@ -203,7 +210,7 @@ def run_stream(frame, conf, imgsz, require_bike, lang):
     """Photo mode: analyze one captured picture."""
     lang = norm(lang)
     if frame is None:
-        yield None, empty_card(lang)
+        yield None, camera_wait_card(lang)
         return
     yield None, SKELETON
     bgr = cv2.cvtColor(_limit_size(frame), cv2.COLOR_RGB2BGR)
@@ -215,7 +222,7 @@ def run_stream_live(frame, conf, imgsz, require_bike, lang):
     """Live mode: one frame of the webcam stream. Never raises, so the stream keeps running."""
     lang = norm(lang)
     if frame is None:
-        return None, empty_card(lang)
+        return None, camera_wait_card(lang)
     try:
         bgr = cv2.cvtColor(_limit_size(frame, 1280), cv2.COLOR_RGB2BGR)
         t0 = time.time()
@@ -233,13 +240,13 @@ def run_cctv(url, referer, conf, imgsz, require_bike, fps, lang):
     url = (url or "").strip()
     bad = _check_stream_url(url, lang)
     if bad:
-        yield None, _error_card(t(lang, "err.url.title"), bad)
+        yield None, _error_card(t(lang, "err.url.title"), bad), counter_card(lang)
         return
     ref = "".join(ch for ch in (referer or "") if ch.isprintable()).strip()[:300]  # no CR/LF header injection
     if ref and not ref.startswith(("http://", "https://")):
-        yield None, _error_card(t(lang, "err.ref.title"), t(lang, "err.ref.detail"))
+        yield None, _error_card(t(lang, "err.ref.title"), t(lang, "err.ref.detail")), counter_card(lang)
         return
-    yield None, SKELETON
+    yield None, SKELETON, counter_card(lang)
     fps = min(FPS_MAX, max(1.0, float(fps or FPS_DEFAULT)))
     yield from _stream_frames(url, ref, conf, imgsz, require_bike, fps, lang)
 
@@ -262,6 +269,7 @@ def _stream_frames(url, ref, conf, imgsz, require_bike, fps, lang):
     """Pull frames with ffmpeg (OpenCV's URL capture is unreliable on macOS wheels) and annotate them."""
     import imageio_ffmpeg
 
+    det, counter = detector.new_tracking_session(), CumulativeCounter()  # fresh ids and totals for every run
     reader = imageio_ffmpeg.read_frames(url, pix_fmt="rgb24", input_params=_ffmpeg_input_params(url, ref),
                                         output_params=["-vf", f"fps={fps}"])
     t_end = time.time() + MAX_LIVE_SECONDS
@@ -272,21 +280,24 @@ def _stream_frames(url, ref, conf, imgsz, require_bike, fps, lang):
             frame = np.frombuffer(raw, np.uint8).reshape(h, w, 3)
             bgr = cv2.cvtColor(_limit_size(frame), cv2.COLOR_RGB2BGR)
             t0 = time.time()
-            result = detector.detect(bgr, conf=conf, imgsz=int(imgsz), require_bike=require_bike)
+            result = det.detect(bgr, conf=conf, imgsz=int(imgsz), require_bike=require_bike, track=True)
+            counter.update(result)
+            totals = counter_card(lang, counter.helmet, counter.no_helmet)
             ms = (time.time() - t0) * 1000
-            annotated = cv2.cvtColor(detector.draw(bgr, result), cv2.COLOR_BGR2RGB)
-            yield annotated, status_text(result, lang, ms)
+            annotated = cv2.cvtColor(det.draw(bgr, result), cv2.COLOR_BGR2RGB)
+            yield annotated, status_text(result, lang, ms), totals
             if time.time() > t_end:
-                yield annotated, _time_limit_card(lang)
+                yield annotated, _time_limit_card(lang), totals
                 return
     except Exception as e:  # noqa: BLE001
         msg = str(e)
         print("stream failed:", msg[-300:])
         if "403" in msg:
             detail = t(lang, "err.s403.detail" if LOCAL_MODE else "err.s403.server")
-            yield None, _error_card(t(lang, "err.s403.title"), detail)
+            yield None, _error_card(t(lang, "err.s403.title"), detail), gr.skip()
         else:  # raw ffmpeg output is only shown to the owner, never to public visitors
-            yield None, _error_card(t(lang, "err.stream_fail"), msg[-200:] if LOCAL_MODE else t(lang, "err.stream_hint"))
+            detail = msg[-200:] if LOCAL_MODE else t(lang, "err.stream_hint")
+            yield None, _error_card(t(lang, "err.stream_fail"), detail), gr.skip()
     finally:
         reader.close()
 
@@ -333,19 +344,22 @@ def run_screen(full, x, y, w, h, conf, imgsz, require_bike, fps, lang):
     except gr.Error:
         raise
     except Exception as e:  # noqa: BLE001
-        yield None, _error_card(t(lang, "err.screen_fail.title"), t(lang, "err.screen_fail.detail", e=e))
+        yield None, _error_card(t(lang, "err.screen_fail.title"), t(lang, "err.screen_fail.detail", e=e)), counter_card(lang)
         return
-    yield None, SKELETON
+    yield None, SKELETON, counter_card(lang)
+    det, counter = detector.new_tracking_session(), CumulativeCounter()  # fresh ids and totals for every run
     period = 1.0 / max(1.0, float(fps))
     t_end = time.time() + MAX_LIVE_SECONDS
     while time.time() < t_end:  # also ends when the user presses Stop (event is cancelled)
         t0 = time.time()
         bgr = _limit_size(src.grab(), 1920)
-        result = detector.detect(bgr, conf=conf, imgsz=int(imgsz), require_bike=require_bike)
+        result = det.detect(bgr, conf=conf, imgsz=int(imgsz), require_bike=require_bike, track=True)
+        counter.update(result)
         ms = (time.time() - t0) * 1000
-        yield cv2.cvtColor(detector.draw(bgr, result), cv2.COLOR_BGR2RGB), status_text(result, lang, ms)
+        yield (cv2.cvtColor(det.draw(bgr, result), cv2.COLOR_BGR2RGB), status_text(result, lang, ms),
+               counter_card(lang, counter.helmet, counter.no_helmet))
         time.sleep(max(0.0, period - (time.time() - t0)))
-    yield None, _time_limit_card(lang)
+    yield None, _time_limit_card(lang), gr.skip()
 
 
 def run_live(mode, full, x, y, w, h, conf, imgsz, require_bike, fps, url, referer, lang):
@@ -417,6 +431,7 @@ def build_app() -> gr.Blocks:
                             track = R(gr.Checkbox(value=True, label=lbl("vid.track")), label="vid.track")
                         btn_v = R(gr.Button(lbl("vid.analyze"), variant="primary"), value="vid.analyze")
                     with gr.Column():
+                        counter_v = gr.HTML(counter_card(L))
                         summary_v = R(gr.HTML(empty_card(L)), value=empty_card)
                         vid_out = R(gr.Video(label=lbl("vid.out"), interactive=False), label="vid.out")
                 with gr.Accordion(lbl("vid.snaps_acc"), open=True) as acc_vs:
@@ -424,7 +439,8 @@ def build_app() -> gr.Blocks:
                     gallery_v = R(gr.Gallery(label=lbl("vid.snaps"), columns=[2, 3, 4], height=260), label="vid.snaps")
                     csv_v = R(gr.File(label=lbl("vid.csv")), label="vid.csv")
                 btn_v.click(run_video, [vid_in, conf_v, imgsz_v, stride, bike_v, track, max_s, lang_state],
-                            [vid_out, summary_v, gallery_v, csv_v], trigger_mode="once")
+                            [vid_out, summary_v, gallery_v, csv_v, counter_v], trigger_mode="once",
+                            show_progress_on=[vid_out])  # keep the totals visible while it runs
 
             # ---------------------------------------------------------- camera
             with gr.Tab(lbl("tab.camera")) as tab_c:
@@ -437,15 +453,16 @@ def build_app() -> gr.Blocks:
                                value=lambda lg: tip_live(lg, MAX_LIVE_SECONDS))
                 with gr.Row(equal_height=False):
                     with gr.Column():
-                        # Photo mode: non-streaming, works on phone browsers (upload opens the native camera)
-                        cam = R(gr.Image(sources=["upload", "webcam"], type="numpy", label=lbl("cam.label"),
-                                         placeholder=lbl("img.placeholder")), label="cam.label", placeholder="img.placeholder")
+                        # Photo mode: camera only (saved pictures belong to the Image tab). Browsers give camera
+                        # access on localhost or https only.
+                        cam = R(gr.Image(sources=["webcam"], type="numpy", label=lbl("cam.label"), elem_id="hv-cam"),
+                                label="cam.label")
                         # Live mode: continuous frames from the webcam (laptop / localhost or https)
                         cam_live = R(gr.Image(sources=["webcam"], streaming=True, type="numpy", label=lbl("cam.live_label"),
                                               visible=False), label="cam.live_label")
                         conf_c, imgsz_c, bike_c = common_controls(IMGSZ_CAMERA, False)
                     with gr.Column():
-                        status_c = R(gr.HTML(empty_card(L)), value=empty_card)
+                        status_c = R(gr.HTML(camera_wait_card(L)), value=camera_wait_card)
                         cam_out = R(gr.Image(label=lbl("cam.result"), interactive=False), label="cam.result")
                 cam.change(run_stream, [cam, conf_c, imgsz_c, bike_c, lang_state], [cam_out, status_c],
                            concurrency_limit=1, show_progress="hidden")
@@ -457,7 +474,7 @@ def build_app() -> gr.Blocks:
                 def on_cam_mode(mode, lang):
                     live = mode == CAM_LIVE
                     return (gr.update(visible=not live), gr.update(visible=not live), gr.update(visible=live),
-                            gr.update(visible=live), None, empty_card(norm(lang)))
+                            gr.update(visible=live), None, camera_wait_card(norm(lang)))
                 cam_mode.change(on_cam_mode, [cam_mode, lang_state], [cam, tip_photo, cam_live, tip_live_c, cam_out, status_c])
 
             # ---------------------------------------------------------- live CCTV
@@ -488,6 +505,7 @@ def build_app() -> gr.Blocks:
                             btn_go = R(gr.Button(lbl("cctv.start"), variant="primary"), value="cctv.start")
                             btn_stop = R(gr.Button(lbl("cctv.stop"), variant="secondary"), value="cctv.stop")
                     with gr.Column():
+                        counter_t = gr.HTML(counter_card(L))
                         status_t = R(gr.HTML(empty_card(L)), value=empty_card)
                         out_t = R(gr.Image(label=lbl("cctv.out"), interactive=False), label="cctv.out")
                 src_mode.change(lambda m: (gr.update(visible=m == SRC_SCREEN), gr.update(visible=m != SRC_SCREEN)),
@@ -495,7 +513,8 @@ def build_app() -> gr.Blocks:
                 btn_prev.click(preview_screen, [full_s, x_s, y_s, w_s, h_s, lang_state], prev_img)
                 ev_live = btn_go.click(
                     run_live, [src_mode, full_s, x_s, y_s, w_s, h_s, conf_t, imgsz_t, bike_t, fps_t, url_t, ref_t, lang_state],
-                    [out_t, status_t], concurrency_limit=1, concurrency_id="cctv", trigger_mode="once")
+                    [out_t, status_t, counter_t], concurrency_limit=1, concurrency_id="cctv", trigger_mode="once",
+                    show_progress_on=[out_t])
                 btn_stop.click(lambda lang: _error_card(t(norm(lang), "status.stopped.title"), t(norm(lang), "status.stopped.sub")),
                                lang_state, status_t, cancels=[ev_live])
 
@@ -514,9 +533,16 @@ def build_app() -> gr.Blocks:
                        for _, props in reg]
             return updates + [lang]
 
+        counters = [counter_v, counter_t]  # translated on page load only: a language switch must not zero them
+
+        def apply_lang_load(lang):
+            out = apply_lang(lang)
+            code = out[-1]
+            return out[:-1] + [counter_card(code), counter_card(code)] + [code]
+
         js_lang = "(x) => [window.hvLang()]"
         js_ready = "() => { window.hvReady && window.hvReady(); }"
-        demo.load(apply_lang, [lang_box], targets + [lang_state], js=js_lang, show_progress="hidden").then(
+        demo.load(apply_lang_load, [lang_box], targets + counters + [lang_state], js=js_lang, show_progress="hidden").then(
             None, None, None, js=js_ready)
         apply_btn.click(apply_lang, [lang_box], targets + [lang_state], js=js_lang, show_progress="hidden").then(
             None, None, None, js=js_ready)

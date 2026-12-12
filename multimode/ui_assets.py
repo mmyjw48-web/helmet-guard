@@ -335,9 +335,11 @@ JS = r"""
     else if (a === 'tab') gotoTab(parseInt(el.getAttribute('data-tab'), 10));
     else if (a === 'lang') { setLang(el.getAttribute('data-lang'), true); var ab = document.getElementById('hv-apply'); if (ab) ab.click(); }
     else if (a === 'open-cam') {
-      var cams = [].slice.call(document.querySelectorAll('button[aria-label="Capture from camera"]'))
-        .filter(function (b) { return b.offsetParent !== null; });
+      var box = document.getElementById('hv-cam');  // the camera-only photo box
+      var cams = box ? [].slice.call(box.querySelectorAll('button'))
+        .filter(function (b) { return b.offsetParent !== null && b.textContent.trim(); }) : [];  // "access webcam"
       if (cams[0]) cams[0].click();
+      if (box) box.scrollIntoView({behavior: reduce ? 'auto' : 'smooth', block: 'center'});
     }
     else if (a === 'scroll') { var t = document.querySelector(el.getAttribute('data-target')); if (t) t.scrollIntoView({behavior: reduce ? 'auto' : 'smooth'}); }
   });
@@ -447,6 +449,24 @@ def card(kind, title, sub, metrics):
 
 def empty_card(lang) -> str:
     return card("none", t(lang, "res.wait.title"), t(lang, "res.wait.sub"), [])
+
+
+def camera_wait_card(lang) -> str:
+    """The camera tab's idle card: it must not ask for an upload."""
+    return card("none", t(lang, "res.wait.title"), t(lang, "cam.wait"), [])
+
+
+def counter_card(lang, helmet: int | None = 0, no_helmet: int | None = 0) -> str:
+    """Running totals of counted riders. None shows a dash (tracking is off, so riders cannot be counted)."""
+    off = helmet is None
+    values = (("cnt.helmet", helmet, "var(--ok)"), ("cnt.no_helmet", no_helmet, "var(--bad)"),
+              ("cnt.total", None if off else helmet + no_helmet, "var(--ink)"))  # total = all riders counted
+    body = "".join(f'<div class="metric"><b style="color:{color};font-size:2rem">{"—" if off else int(v)}</b>'
+                   f'<span>{_e(t(lang, key))}</span></div>' for key, v, color in values)
+    return (f'<div class="vcard" role="status"><div class="head"><div class="badge">{icon("scan-line")}</div>'
+            f'<div><h3 class="title">{_e(t(lang, "cnt.title"))}</h3>'
+            f'<p class="sub">{_e(t(lang, "cnt.off" if off else "cnt.note"))}</p></div></div>'
+            f'<div class="metrics">{body}</div></div>')
 
 
 SKELETON = ('<div class="vcard" aria-busy="true"><div class="sk-row"><div class="sk sk-badge"></div>'

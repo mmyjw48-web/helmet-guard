@@ -9,7 +9,7 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from helmet_core import FrameResult, HelmetDetector
+from helmet_core import CumulativeCounter, FrameResult, HelmetDetector
 
 
 class VideoWriter:
@@ -45,12 +45,15 @@ class VideoWriter:
             self._cv.release()
 
 
-def analyze_video(detector: HelmetDetector, src: str, out_dir: str, conf: float = 0.35,
-                  imgsz: int = 640, stride: int = 2, require_bike: bool = True, track: bool = True,
-                  max_seconds: float = 0, max_width: int = 1280,
-                  progress: Callable[[float, str], None] | None = None) -> dict:
+def iter_analyze_video(detector: HelmetDetector, src: str, out_dir: str, conf: float = 0.35,
+                       imgsz: int = 640, stride: int = 2, require_bike: bool = True, track: bool = True,
+                       max_seconds: float = 0, max_width: int = 1280,
+                       progress: Callable[[float, str], None] | None = None, push_every: float = 0.5):
     """Analyse a video file. Every `stride`-th frame is run through the model; the frames in
-    between reuse the last detections so the output video stays smooth."""
+    between reuse the last detections so the output video stays smooth.
+
+    A generator: about every `push_every` seconds it yields ("counts", (helmet, no_helmet)) with the running
+    totals of riders counted so far (they only go up), and at the end ("done", stats)."""
     cap = cv2.VideoCapture(src)
     if not cap.isOpened():
         raise ValueError(f"Cannot open video: {src}")
@@ -68,8 +71,8 @@ def analyze_video(detector: HelmetDetector, src: str, out_dir: str, conf: float 
     writer = None
     last = FrameResult()
     frame_idx = analysed = violation_frames = 0
-    violator_hits: dict[int, int] = {}
-    helmet_ids, violator_ids = set(), set()
+    counter = CumulativeCounter()
+    last_push = 0.0
     snapshots: list[tuple[str, np.ndarray]] = []
     last_snap_t = -10.0
     t0 = time.time()
@@ -95,15 +98,13 @@ def analyze_video(detector: HelmetDetector, src: str, out_dir: str, conf: float 
                     for d in last.detections:
                         log.writerow([frame_idx, f"{t_s:.2f}", d.kind, f"{d.conf:.3f}", d.track_id,
                                       int(d.on_bike), *d.box])
-                        if d.track_id is not None and d.on_bike:
-                            if d.kind == "helmet":
-                                helmet_ids.add(d.track_id)
-                            elif d.kind == "no_helmet":
-                                violator_hits[d.track_id] = violator_hits.get(d.track_id, 0) + 1
-                                if violator_hits[d.track_id] >= 2:  # seen twice -> not a one-frame flicker
-                                    violator_ids.add(d.track_id)
+                    if track:
+                        counter.update(last)
                     if last.violation:
                         violation_frames += 1
+                    if track and time.time() - last_push >= push_every:
+                        last_push = time.time()
+                        yield "counts", (counter.helmet, counter.no_helmet)
 
                 annotated = det.draw(frame, last)
                 cv2.putText(annotated, f"t={t_s:5.1f}s", (10, annotated.shape[0] - 12),
@@ -123,7 +124,7 @@ def analyze_video(detector: HelmetDetector, src: str, out_dir: str, conf: float 
             writer.close()
 
     elapsed = time.time() - t0
-    return {
+    yield "done", {
         "video": out_video,
         "csv": out_csv,
         "snapshots": snapshots,
@@ -133,6 +134,15 @@ def analyze_video(detector: HelmetDetector, src: str, out_dir: str, conf: float 
         "duration_s": frame_idx / fps,
         "processing_s": elapsed,
         "processing_fps": analysed / elapsed if elapsed else 0.0,
-        "unique_helmet": len(helmet_ids) if track else None,
-        "unique_violators": len(violator_ids) if track else None,
+        "unique_helmet": counter.helmet if track else None,
+        "unique_violators": counter.no_helmet if track else None,
     }
+
+
+def analyze_video(*args, **kwargs) -> dict:
+    """Same as iter_analyze_video, but returns only the final statistics."""
+    stats = None
+    for kind, payload in iter_analyze_video(*args, **kwargs):
+        if kind == "done":
+            stats = payload
+    return stats

@@ -76,6 +76,41 @@ class FrameResult:
         return sum(1 for d in self.detections if d.kind == kind and (d.on_bike or not only_on_bike))
 
 
+class CumulativeCounter:
+    """Running totals of riders that only ever go up (unlike the per-frame counts, which fall to 0 when the
+    rider leaves the picture).
+
+    A rider is a head on a motorcycle that has a tracker id. Each rider is counted once, in the first category
+    (helmet / no_helmet) that was seen in `confirm` analysed frames, so a one-frame flicker is not counted.
+    A counted rider is never moved to the other category, so neither total can decrease.
+    Call `update()` once per analysed frame, with a result produced with tracking on."""
+
+    def __init__(self, confirm: int = 2):
+        self.confirm = max(1, int(confirm))
+        self.helmet = 0
+        self.no_helmet = 0
+        self._seen: dict[tuple[int, str], int] = {}
+        self._counted: set[int] = set()
+
+    def update(self, result: FrameResult) -> None:
+        for d in result.detections:
+            if d.kind not in ("helmet", "no_helmet") or not d.on_bike or d.track_id is None:
+                continue
+            if d.track_id in self._counted:
+                continue
+            key = (d.track_id, d.kind)
+            self._seen[key] = self._seen.get(key, 0) + 1
+            if self._seen[key] < self.confirm:
+                continue
+            self._counted.add(d.track_id)
+            self._seen.pop((d.track_id, "helmet"), None)
+            self._seen.pop((d.track_id, "no_helmet"), None)
+            if d.kind == "helmet":
+                self.helmet += 1
+            else:
+                self.no_helmet += 1
+
+
 def _iou(a, b) -> float:
     ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
     iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
